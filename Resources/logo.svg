@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- PB-Logo-Muster: dunkle Kachel, Symbol als Strich in der Farbe des Plugins (Strich 12, runde Enden) -->
+  <rect x="4" y="4" width="248" height="248" rx="56" fill="#111111"/>
+  <rect x="4.5" y="4.5" width="247" height="247" rx="55.5" fill="none" stroke="#ffffff" stroke-opacity="0.08"/>
+  <g fill="none" stroke="#e8a23a" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Low End: Fokus-Klammer um eine tiefe Welle -->
+    <path d="M60 92 V164"/>
+    <path d="M196 92 V164"/>
+    <path d="M84 128 C100 80 112 80 128 128 C144 176 156 176 172 128"/>
+  </g>
+</svg>
