@@ -6,12 +6,12 @@
 
 #include "PbPlugin.h"
 #include "LowEndDsp.h"
+#include "FhSmooth.h"
 #include <functional>
 #include <vector>
 
 class LowEndDisplay : public pb::Display,
-                      public juce::SettableTooltipClient,
-                      private juce::Timer
+                      public juce::SettableTooltipClient
 {
 public:
     struct Range
@@ -23,21 +23,19 @@ public:
 
     LowEndDisplay (LowEndDsp& source, Range r) : dsp (&source), range (std::move (r))
     {
-        spectrum.assign (fftSize / 2, -120.0f);
         window.resize ((size_t) fftSize);
         for (int i = 0; i < fftSize; ++i)
             window[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * (float) i / (float) (fftSize - 1));
-        startTimerHz (30);
     }
-
-    ~LowEndDisplay() override { stopTimer(); }
 
     /** Für das Editor-Bild: anderen DSP (mit Testsignal gefüllt) zeigen und sofort auswerten. */
     void showStatic (LowEndDsp& source)
     {
         dsp = &source;
-        for (int k = 0; k < 40; ++k)
-            analyse();
+        analyse();
+        spectrum.snap();
+        shownGain = dsp->contrastGainDb.load();
+        staticView = true;
         repaint();
     }
 
@@ -95,16 +93,17 @@ public:
 
         // Spektrum: Fläche weiß 8 %, Linie im Band in pc, außerhalb gedämpft
         juce::Path line, area;
-        const int cols = juce::jmax (2, (int) plot.getWidth());
-        area.startNewSubPath (plot.getX(), plot.getBottom());
+        const int cols = juce::jmax (2, (int) plot.getWidth() / 2);
+        levels.resize ((size_t) cols + 1);
+        points.resize ((size_t) cols + 1);
         for (int c = 0; c <= cols; ++c)
-        {
-            const float x = plot.getX() + (float) c * plot.getWidth() / (float) cols;
-            const float y = yForDb (levelAt (hzForX (x)));
-            if (c == 0) line.startNewSubPath (x, y);
-            else        line.lineTo (x, y);
-            area.lineTo (x, y);
-        }
+            levels[(size_t) c] = levelAt (hzForX (plot.getX() + (float) c * plot.getWidth() / (float) cols));
+        pb::smooth::gaussian (levels, 2.0f, scratch);
+        for (int c = 0; c <= cols; ++c)
+            points[(size_t) c] = { plot.getX() + (float) c * plot.getWidth() / (float) cols, yForDb (levels[(size_t) c]) };
+        pb::smooth::addCurve (line, points);
+        area.startNewSubPath (plot.getX(), plot.getBottom());
+        pb::smooth::addCurve (area, points, false);
         area.lineTo (plot.getRight(), plot.getBottom());
         area.closeSubPath();
         {
@@ -113,7 +112,7 @@ public:
             g.setColour (t.reference);
             g.fillPath (area);
             g.setColour (t.readout.withAlpha (0.35f));
-            g.strokePath (line, juce::PathStrokeType (1.2f));
+            g.strokePath (line, juce::PathStrokeType (1.2f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
             g.reduceClipRegion (juce::Rectangle<float> (x0, plot.getY(), x1 - x0, plot.getHeight()).toNearestInt());
             g.setColour (pc.withAlpha (0.20f));
             g.fillPath (area);
@@ -205,7 +204,11 @@ private:
     LowEndDsp* dsp;
     Range range;
     juce::dsp::FFT fft { fftOrder };
-    std::vector<float> window, spectrum;
+    std::vector<float> window, levels, scratch;
+    std::vector<juce::Point<float>> points;
+    pb::smooth::SmoothValues spectrum { fftSize / 2, -120.0f };
+    int lastEnd = -1;
+    bool staticView = false;
     std::vector<float> work = std::vector<float> ((size_t) fftSize * 2);
     float shownGain = 0.0f;
     Drag drag = Drag::none;
@@ -249,33 +252,35 @@ private:
     float levelAt (float hz) const
     {
         const float bin = hz / (float) dsp->getSampleRate() * (float) fftSize;
-        const int b = juce::jlimit (1, (int) spectrum.size() - 2, (int) bin);
-        const float f = juce::jlimit (0.0f, 1.0f, bin - (float) b);
-        return spectrum[(size_t) b] + f * (spectrum[(size_t) b + 1] - spectrum[(size_t) b]);
+        return pb::smooth::cubicAt (spectrum.data(), spectrum.size(), juce::jmax (1.0f, bin));
     }
 
     void analyse()
     {
         const int end = dsp->ringWrite.load (std::memory_order_acquire);
+        if (end == lastEnd)
+            return;   // nichts Neues vom Audio-Thread
+        lastEnd = end;
         for (int i = 0; i < fftSize; ++i)
             work[(size_t) i] = dsp->ring[(size_t) ((end - fftSize + i) & (LowEndDsp::ringSize - 1))] * window[(size_t) i];
         std::fill (work.begin() + fftSize, work.end(), 0.0f);
         fft.performFrequencyOnlyForwardTransform (work.data(), true);
 
         const float norm = 4.0f / (float) fftSize;   // Hann: Sinus mit Amplitude 1 -> 0 dB
-        for (size_t k = 0; k < spectrum.size(); ++k)
-        {
-            const float db = juce::Decibels::gainToDecibels (work[k] * norm, -120.0f);
-            spectrum[k] = db > spectrum[k] ? db : juce::jmax (db, spectrum[k] - 1.5f);   // schnell hoch, langsam runter
-        }
-
-        const float target = dsp->contrastGainDb.load();
-        shownGain = std::abs (target) > std::abs (shownGain) ? target : shownGain * 0.85f + target * 0.15f;
+        spectrum.feed ([&] (int k) { return juce::Decibels::gainToDecibels (work[(size_t) k] * norm, -120.0f); });
     }
 
-    void timerCallback() override
+    /** Ein Bild (dt Sekunden seit dem letzten): schnell hoch, langsam runter. */
+    void frame (double dt)
     {
+        if (staticView)
+            return;
         analyse();
+        spectrum.advance (dt, 30.0f, 220.0f);
+        const float target = dsp->contrastGainDb.load();
+        shownGain += (target - shownGain) * pb::smooth::approach (dt, std::abs (target) > std::abs (shownGain) ? 20.0f : 205.0f);
         repaint();
     }
+
+    pb::smooth::FrameClock clock { *this, [this] (double dt) { frame (dt); } };   // zuletzt: wird zuerst gelöscht
 };
